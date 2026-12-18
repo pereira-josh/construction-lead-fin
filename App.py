@@ -269,7 +269,8 @@ api_choice = st.sidebar.radio("Search Engine", ["Free Web Search (No Key Needed)
 
 google_api_key = ""
 if api_choice == "Google Places API (New)":
-    google_api_key = st.sidebar.text_input("Google Places API Key", type="password")
+    google_api_key = st.sidebar.text_input("Google Places API Key", value=st.secrets.get("GOOGLE_API_KEY", ""), type="password")
+
     st.sidebar.info("Make sure 'Places API (New)' is enabled in your Google Cloud Console.")
 
 run_search = st.sidebar.button("Run Search & Scraping 🚀")
