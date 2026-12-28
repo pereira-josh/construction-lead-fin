@@ -97,7 +97,6 @@ def scrape_website_for_contacts(website_url, need_phone=True):
         if res.status_code == 200:
             parse_soup(BeautifulSoup(res.text, 'html.parser'))
 
-        # Check contact/about pages if missing email or phone
         if not emails or (need_phone and not phones):
             parsed = urlparse(res.url if res.status_code == 200 else url)
             base_domain = f"{parsed.scheme}://{parsed.netloc}"
@@ -131,7 +130,7 @@ def categorize_company(name, types_list, snippet=""):
         "General Contractor": ["general contractor", "gc", "commercial builder", "construction group", "general contracting", "construction services"],
         "Design-Build": ["design build", "design-build", "architectural construction", "design & build"],
         "Commercial / Retail Fit-Out": ["interior", "fit-out", "tenant improvement", "retail", "remodeling", "renovation", "office renovation"],
-        "Civil & Infrastructure": ["civil", "concrete", "paving", "infrastructure", "excavation", "site work", "roadwork", "masonry", "earthwork"],
+        "Civil & Masonry": ["civil", "concrete", "paving", "infrastructure", "excavation", "site work", "roadwork", "masonry", "brick", "stone", "earthwork"],
         "Mechanical, Electrical & Plumbing (MEP)": ["electrical", "electric", "mechanical", "hvac", "plumbing", "piping", "fire protection"],
         "Industrial & Specialty": ["industrial", "steel", "metal", "warehouse", "roofing", "facade", "demolition", "glazing", "glass"],
     }
@@ -144,8 +143,8 @@ def categorize_company(name, types_list, snippet=""):
 # SEARCH ENGINES
 # -----------------------------------------------------------------------------
 
-def search_companies_via_places_new(query, api_key, max_results=20):
-    """Fetch companies using Google Places API (New)."""
+def search_companies_via_places_new(query, api_key, max_results=20, min_rating=4.0):
+    """Fetch companies with 4.0+ star ratings using Google Places API (New)."""
     url = "https://places.googleapis.com/v1/places:searchText"
     headers = {
         "Content-Type": "application/json",
@@ -157,7 +156,11 @@ def search_companies_via_places_new(query, api_key, max_results=20):
     next_page_token = None
 
     while len(results) < max_results:
-        payload = {"textQuery": query, "pageSize": min(20, max_results - len(results))}
+        payload = {
+            "textQuery": query,
+            "pageSize": min(20, max_results - len(results)),
+            "minRating": min_rating
+        }
         if next_page_token:
             payload["pageToken"] = next_page_token
 
@@ -173,11 +176,15 @@ def search_companies_via_places_new(query, api_key, max_results=20):
             break
 
         for item in places:
+            rating = item.get("rating")
+            # Strictly enforce 4.0+ stars and skip unrated companies
+            if rating is None or float(rating) < min_rating:
+                continue
+
             name = item.get("displayName", {}).get("text", "N/A")
             address = item.get("formattedAddress", "N/A")
             phone = item.get("nationalPhoneNumber", "Not Found")
             website = item.get("websiteUri", "")
-            rating = item.get("rating", "N/A")
             reviews = item.get("userRatingCount", 0)
             types = item.get("types", [])
 
@@ -188,7 +195,7 @@ def search_companies_via_places_new(query, api_key, max_results=20):
                 "Email Address": "Scanning...",
                 "Website": website,
                 "Address": address,
-                "Google Rating": f"{rating} ★ ({reviews} reviews)" if rating != "N/A" else "N/A",
+                "Google Rating": f"{rating} ★ ({reviews} reviews)",
                 "Raw Website": website
             })
 
@@ -199,19 +206,23 @@ def search_companies_via_places_new(query, api_key, max_results=20):
     return results[:max_results]
 
 def search_companies_free(query, max_results=20):
-    """Free web search using DDGS (multi-engine metasearch)."""
+    """Free web search fallback (note: does not have Google star ratings)."""
     if not DDGS_AVAILABLE:
-        raise RuntimeError("Missing 'ddgs' library. Add 'ddgs' to requirements.txt or run: pip install ddgs")
+        raise RuntimeError("Missing 'ddgs' library. Add 'ddgs' to requirements.txt.")
 
     bad_domains = [
         'yelp.com', 'yellowpages.com', 'bbb.org', 'angi.com', 'homeadvisor.com',
         'thumbtack.com', 'linkedin.com', 'facebook.com', 'instagram.com',
         'wikipedia.org', 'mapquest.com', 'buildzoom.com', 'houzz.com',
         'glassdoor.com', 'indeed.com', 'ziprecruiter.com', 'reddit.com',
-        'youtube.com', 'clutch.co', 'expertise.com', 'forbes.com', 'enr.com'
+        'youtube.com', 'clutch.co', 'expertise.com', 'forbes.com', 'enr.com',
+        'homedepot.com', 'lowes.com', 'menards.com', 'acehardware.com',
+        'thespruce.com', 'familyhandyman.com', 'wikihow.com', 'bobvila.com',
+        'thisoldhouse.com', 'hgtv.com', 'merriam-webster.com', 'britannica.com'
     ]
 
-    raw_hits = DDGS().text(query, max_results=max_results * 2)
+    refined_query = f'{query} "contact" OR "services" -site:homedepot.com -site:lowes.com -site:yelp.com'
+    raw_hits = DDGS().text(refined_query, region="us-en", max_results=max_results * 3)
     companies = []
     seen_domains = set()
 
@@ -219,16 +230,11 @@ def search_companies_free(query, max_results=20):
         link = hit.get("href", "")
         title = hit.get("title", "")
         snippet = hit.get("body", "")
-
         if not link or not title:
             continue
 
         domain = urlparse(link).netloc.lower().replace("www.", "")
-        if not domain or domain in seen_domains:
-            continue
-        if any(bad in domain for bad in bad_domains):
-            continue
-        if any(word in title.lower() for word in ["top 10", "best 10", "best commercial", "directory", "list of"]):
+        if not domain or domain in seen_domains or any(bad in domain for bad in bad_domains):
             continue
 
         seen_domains.add(domain)
@@ -239,6 +245,101 @@ def search_companies_free(query, max_results=20):
             "Category": categorize_company(company_name, [], snippet),
             "Phone Number": "Scanning...",
             "Email Address": "Scanning...",
+            "Website": f"https://{domain}",
+            "Address": "See Website",
+            "Google Rating": "N/A",
+            "Raw Website": link
+        })
+        if len(companies) >= max_results:
+            break
+
+    return companies
+
+# -----------------------------------------------------------------------------
+# MAIN APP INTERFACE
+# -----------------------------------------------------------------------------
+
+st.sidebar.markdown("### Search Settings")
+
+construction_type = st.sidebar.text_input(
+    "Type of Construction",
+    value="masonry",
+    placeholder="e.g., masonry, general contractor, roofing, electrical"
+)
+
+location = st.sidebar.text_input(
+    "Location",
+    value="Atlanta, GA",
+    placeholder="e.g., Atlanta, GA or Savannah, GA"
+)
+
+max_leads = st.sidebar.slider("Maximum Results", min_value=5, max_value=50, value=20, step=5)
+st.sidebar.caption("⭐ Filtered to **4.0+ star** rated companies only (Google Places).")
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("### Data Source")
+extract_contacts = st.sidebar.checkbox("Crawl Websites for Emails & Phones", value=True)
+api_choice = st.sidebar.radio("Search Engine", ["Google Places API (New)", "Free Web Search (No Ratings)"])
+
+google_api_key = ""
+if api_choice == "Google Places API (New)":
+    default_key = st.secrets.get("GOOGLE_API_KEY", "") if hasattr(st, "secrets") else ""
+    google_api_key = st.sidebar.text_input("Google Places API Key", value=default_key, type="password")
+
+run_search = st.sidebar.button("Run Search & Scraping 🚀")
+
+st.markdown('<div class="main-header">🏗️ Commercial Construction Lead Finder</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-header">Find 4.0★+ commercial construction companies by trade and location.</div>', unsafe_allow_html=True)
+
+if "scraped_data" not in st.session_state:
+    st.session_state.scraped_data = None
+if "last_label" not in st.session_state:
+    st.session_state.last_label = "leads"
+
+if run_search:
+    st.session_state.scraped_data = None
+
+    if not construction_type.strip() or not location.strip():
+        st.error("Please enter both a **Type of Construction** and a **Location**.")
+    else:
+        # Build clean commercial search query from the two boxes
+        c_type = construction_type.strip()
+        loc = location.strip()
+        prefix = "" if "commercial" in c_type.lower() else "commercial "
+        combined_query = f"{prefix}{c_type} contractors in {loc}"
+        st.session_state.last_label = f"{c_type}_{loc}".replace(" ", "_").replace(",", "")
+
+        with st.spinner(f"Searching for 4.0★+ {combined_query}..."):
+            if api_choice == "Google Places API (New)" and not google_api_key:
+                st.error("Please enter your Google Places API Key.")
+            else:
+                try:
+                    if api_choice == "Google Places API (New)":
+                        raw_results = search_companies_via_places_new(combined_query, google_api_key, max_leads, min_rating=4.0)
+                    else:
+                        raw_results = search_companies_free(combined_query, max_leads)
+
+                    if not raw_results:
+                        st.warning(f"No 4.0★+ results found for '{combined_query}'. Try a broader trade or nearby city.")
+                    else:
+                        if extract_contacts:
+                            progress_bar = st.progress(0)
+                            status_text = st.empty()
+                            total = len(raw_results)
+
+                            def enrich_task(item):
+                                site = item["Raw Website"]
+                                need_phone = item["Phone Number"] in ("Scanning...", "Not Found", "N/A")
+                                email, phone = scrape_website_for_contacts(site, need_phone=need_phone)
+                                item["Email Address"] = email
+                                if need_phone:
+                                    item["Phone Number"] = phone
+                                return item
+
+                            status_text.text(f"Crawling {total} company websites for emails & phone numbers...")
+                            enriched_results = []
+                            with concurrent.futures.ThreadPoolExecutor(max
+
             "Website": f"https://{domain}",
             "Address": "See Website",
             "Google Rating": "N/A",
