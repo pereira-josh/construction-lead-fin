@@ -338,102 +338,27 @@ if run_search:
 
                             status_text.text(f"Crawling {total} company websites for emails & phone numbers...")
                             enriched_results = []
-                            with concurrent.futures.ThreadPoolExecutor(max
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                                futures = [executor.submit(enrich_task, item) for item in raw_results]
+                                for idx, future in enumerate(concurrent.futures.as_completed(futures)):
+                                    enriched_results.append(future.result())
+                                    progress_bar.progress((idx + 1) / total)
+                                    status_text.text(f"Scraped {idx + 1}/{total} websites...")
 
-            "Website": f"https://{domain}",
-            "Address": "See Website",
-            "Google Rating": "N/A",
-            "Raw Website": link
-        })
+                            progress_bar.empty()
+                            status_text.empty()
+                            raw_results = enriched_results
+                        else:
+                            for r in raw_results:
+                                r["Email Address"] = "Skipped"
+                                if r["Phone Number"] == "Scanning...":
+                                    r["Phone Number"] = "Skipped"
 
-        if len(companies) >= max_results:
-            break
-
-    return companies
-
-# -----------------------------------------------------------------------------
-# MAIN APP INTERFACE
-# -----------------------------------------------------------------------------
-
-st.sidebar.markdown("### Search Settings")
-search_query = st.sidebar.text_input(
-    "Search Query",
-    value="commercial construction companies Atlanta GA",
-    help="Enter keyword + city/state (e.g. 'general contractors Dallas TX')"
-)
-max_leads = st.sidebar.slider("Maximum Results", min_value=5, max_value=50, value=15, step=5)
-
-st.sidebar.markdown("---")
-st.sidebar.markdown("### Data Source")
-extract_contacts = st.sidebar.checkbox("Crawl Websites for Emails & Phones", value=True)
-api_choice = st.sidebar.radio("Search Engine", ["Free Web Search (No Key Needed)", "Google Places API (New)"])
-
-google_api_key = ""
-if api_choice == "Google Places API (New)":
-    google_api_key = st.sidebar.text_input("Google Places API Key", value=st.secrets.get("GOOGLE_API_KEY", ""), type="password")
-
-    st.sidebar.info("Make sure 'Places API (New)' is enabled in your Google Cloud Console.")
-
-run_search = st.sidebar.button("Run Search & Scraping 🚀")
-
-st.markdown('<div class="main-header">🏗️ Commercial Construction Lead Finder</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-header">Search, extract, categorize, and sort commercial construction company leads on-demand.</div>', unsafe_allow_html=True)
-
-if "scraped_data" not in st.session_state:
-    st.session_state.scraped_data = None
-
-if run_search:
-    st.session_state.scraped_data = None
-    with st.spinner("Searching for commercial construction companies..."):
-        if api_choice == "Google Places API (New)" and not google_api_key:
-            st.error("Please enter your Google Places API Key or switch to Free Web Search.")
-        else:
-            try:
-                if api_choice == "Google Places API (New)":
-                    raw_results = search_companies_via_places_new(search_query, google_api_key, max_leads)
-                else:
-                    raw_results = search_companies_free(search_query, max_leads)
-
-                if not raw_results:
-                    st.warning("No results found. Try a broader search query (e.g., 'commercial general contractor Atlanta').")
-                else:
-                    if extract_contacts:
-                        progress_bar = st.progress(0)
-                        status_text = st.empty()
-                        total = len(raw_results)
-
-                        def enrich_task(item):
-                            site = item["Raw Website"]
-                            need_phone = item["Phone Number"] in ("Scanning...", "Not Found", "N/A")
-                            email, phone = scrape_website_for_contacts(site, need_phone=need_phone)
-                            item["Email Address"] = email
-                            if need_phone:
-                                item["Phone Number"] = phone
-                            return item
-
-                        status_text.text(f"Crawling {total} company websites for emails & phone numbers...")
-                        enriched_results = []
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-                            futures = [executor.submit(enrich_task, item) for item in raw_results]
-                            for idx, future in enumerate(concurrent.futures.as_completed(futures)):
-                                enriched_results.append(future.result())
-                                progress_bar.progress((idx + 1) / total)
-                                status_text.text(f"Scraped {idx + 1}/{total} websites...")
-
-                        progress_bar.empty()
-                        status_text.empty()
-                        raw_results = enriched_results
-                    else:
-                        for r in raw_results:
-                            r["Email Address"] = "Skipped"
-                            if r["Phone Number"] == "Scanning...":
-                                r["Phone Number"] = "Skipped"
-
-                    df = pd.DataFrame(raw_results).drop(columns=["Raw Website"], errors="ignore")
-                    st.session_state.scraped_data = df
-                    st.success(f"Found and processed {len(df)} construction companies!")
-            except Exception as e:
-                st.error(f"Error: {e}")
+                        df = pd.DataFrame(raw_results).drop(columns=["Raw Website"], errors="ignore")
+                        st.session_state.scraped_data = df
+                        st.success(f"Found {len(df)} companies (4.0★+) for '{combined_query}'!")
+                except Exception as e:
+                    st.error(f"Error: {e}")
 
 # Display Results
 if st.session_state.scraped_data is not None and not st.session_state.scraped_data.empty:
@@ -445,7 +370,7 @@ if st.session_state.scraped_data is not None and not st.session_state.scraped_da
 
     col1, col2, col3 = st.columns(3)
     with col1:
-        st.markdown(f'<div class="card"><strong>Total Leads Found</strong><br><span style="font-size:1.8rem; font-weight:bold; color:#1E3A8A;">{total_leads}</span></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="card"><strong>Total Leads (4.0★+)</strong><br><span style="font-size:1.8rem; font-weight:bold; color:#1E3A8A;">{total_leads}</span></div>', unsafe_allow_html=True)
     with col2:
         st.markdown(f'<div class="card"><strong>Emails Extracted</strong><br><span style="font-size:1.8rem; font-weight:bold; color:#10B981;">{emails_found} ({int(emails_found/total_leads*100)}%)</span></div>', unsafe_allow_html=True)
     with col3:
@@ -457,7 +382,7 @@ if st.session_state.scraped_data is not None and not st.session_state.scraped_da
     with col_filter:
         selected_category = st.selectbox("Filter by Category:", ["All"] + sorted(df["Category"].unique().tolist()))
     with col_sort:
-        sort_by = st.selectbox("Sort Table By:", ["Company Name", "Category", "Email Address", "Phone Number", "Google Rating"])
+        sort_by = st.selectbox("Sort Table By:", ["Google Rating", "Company Name", "Category", "Email Address", "Phone Number"])
 
     df_filtered = df if selected_category == "All" else df[df["Category"] == selected_category]
 
@@ -481,11 +406,12 @@ if st.session_state.scraped_data is not None and not st.session_state.scraped_da
 
     st.markdown("### Export Leads")
     col_csv, col_xlsx, _ = st.columns([1, 1, 3])
+    file_slug = st.session_state.last_label
     with col_csv:
         st.download_button(
             label="📥 Export as CSV",
             data=df_filtered.to_csv(index=False).encode('utf-8'),
-            file_name=f"construction_leads_{search_query.replace(' ', '_')}.csv",
+            file_name=f"construction_leads_{file_slug}.csv",
             mime='text/csv'
         )
     with col_xlsx:
@@ -495,8 +421,8 @@ if st.session_state.scraped_data is not None and not st.session_state.scraped_da
         st.download_button(
             label="📊 Export as Excel",
             data=buffer.getvalue(),
-            file_name=f"construction_leads_{search_query.replace(' ', '_')}.xlsx",
+            file_name=f"construction_leads_{file_slug}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
 else:
-    st.info("Enter a commercial construction search query in the sidebar and click 'Run Search & Scraping 🚀' to begin.")
+    st.info("Enter a **Type of Construction** and **Location** in the sidebar, then click **Run Search & Scraping 🚀**.")
