@@ -452,4 +452,48 @@ if st.session_state.scraped_data is not None and not st.session_state.scraped_da
             ["Google Rating", "Company Name", "Category", "Email Address", "Phone Number"]
         )
 
-    df_filtered = df if selected_category ==
+    df_filtered = df if selected_category == "All" else df[df["Category"] == selected_category]
+
+    if sort_by == "Google Rating":
+        def extract_rating(r_str):
+            try:
+                return float(str(r_str).split(" ★")[0])
+            except Exception:
+                return -1.0
+        df_filtered = df_filtered.assign(_r=df_filtered["Google Rating"].apply(extract_rating)).sort_values("_r", ascending=False).drop(columns=["_r"])
+    else:
+        df_filtered = df_filtered.sort_values(by=sort_by, ascending=True)
+
+    st.markdown(f"**Showing {len(df_filtered)} leads** ({selected_category}):")
+    st.dataframe(
+        df_filtered,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Website": st.column_config.LinkColumn("Website"),
+            "Distance (mi)": st.column_config.NumberColumn("Distance (mi)", format="%.1f mi")
+        }
+    )
+
+    st.markdown("### Export Leads")
+    col_csv, col_xlsx, _ = st.columns([1, 1, 3])
+    file_slug = st.session_state.last_label
+    with col_csv:
+        st.download_button(
+            label="📥 Export as CSV",
+            data=df_filtered.to_csv(index=False).encode('utf-8'),
+            file_name=f"construction_leads_{file_slug}.csv",
+            mime='text/csv'
+        )
+    with col_xlsx:
+        buffer = io.BytesIO()
+        with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+            df_filtered.to_excel(writer, index=False, sheet_name='Construction Leads')
+        st.download_button(
+            label="📊 Export as Excel",
+            data=buffer.getvalue(),
+            file_name=f"construction_leads_{file_slug}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+else:
+    st.info("Enter a **Type of Construction**, **Location**, and **Search Radius** in the sidebar, then click **Run Search & Scraping 🚀**.")
