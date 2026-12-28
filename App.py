@@ -129,9 +129,327 @@ def scrape_website_for_contacts(website_url, need_phone=True):
         if not emails or (need_phone and not phones):
             parsed = urlparse(res.url if res.status_code == 200 else url)
             base_domain = f"{parsed.scheme}://{parsed.netloc}"
-                        for path in ['/contact', '/contact-us', '/about', '/about-us', '/bids', '/estimating']:
+            for path in ['/contact', '/contact-us', '/about', '/about-us', '/bids', '/estimating']:
                 try:
                     c_res = requests.get(f"{base_domain}{path}", headers=headers, timeout=5)
                     if c_res.status_code == 200:
-                        
-                
+                        parse_soup(BeautifulSoup(c_res.text, 'html.parser'))
+                        if emails and (not need_phone or phones):
+                            break
+                except Exception:
+                    continue
+
+        unique_emails = list(dict.fromkeys([e for e in emails if '@' in e]))
+        unique_phones = list(dict.fromkeys(phones))
+
+        email_str = ", ".join(unique_emails[:3]) if unique_emails else "Contact Form / Not Found"
+        phone_str = unique_phones[0] if unique_phones else "Not Found"
+        return email_str, phone_str
+
+    except Exception:
+        return "Site Blocked / Timeout", "Not Found"
+
+# -----------------------------------------------------------------------------
+# CATEGORIZATION ENGINE
+# -----------------------------------------------------------------------------
+
+def categorize_company(name, types_list, snippet=""):
+    full_text = f"{name} {' '.join(types_list)} {snippet}".lower()
+    categories = {
+        "General Contractor": ["general contractor", "gc", "commercial builder", "construction group", "general contracting", "construction services"],
+        "Design-Build": ["design build", "design-build", "architectural construction", "design & build"],
+        "Commercial / Retail Fit-Out": ["interior", "fit-out", "tenant improvement", "retail", "remodeling", "renovation", "office renovation"],
+        "Civil & Masonry": ["civil", "concrete", "paving", "infrastructure", "excavation", "site work", "roadwork", "masonry", "brick", "stone", "earthwork"],
+        "Mechanical, Electrical & Plumbing (MEP)": ["electrical", "electric", "mechanical", "hvac", "plumbing", "piping", "fire protection"],
+        "Industrial & Specialty": ["industrial", "steel", "metal", "warehouse", "roofing", "facade", "demolition", "glazing", "glass"],
+    }
+    for category, keywords in categories.items():
+        if any(kw in full_text for kw in keywords):
+            return category
+    return "Commercial General Construction"
+
+# -----------------------------------------------------------------------------
+# SEARCH ENGINES
+# -----------------------------------------------------------------------------
+
+def search_companies_via_places_new(query, location_str, api_key, radius_miles=25, max_results=20, min_rating=4.0):
+    """Search 4.0+ star companies within a specific mile radius of the target city."""
+    city_lat, city_lng = get_city_coordinates(location_str, api_key)
+
+    url = "https://places.googleapis.com/v1/places:searchText"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.nationalPhoneNumber,places.websiteUri,places.rating,places.userRatingCount,places.types,places.location,nextPageToken"
+    }
+
+    # Google Places API circle radius max is 50,000 meters (~31 miles)
+    api_radius_meters = min(radius_miles * 1609.34, 50000.0)
+
+    results = []
+    next_page_token = None
+    pages_checked = 0
+
+    while len(results) < max_results and pages_checked < 4:
+        payload = {
+            "textQuery": query,
+            "pageSize": 20,
+            "minRating": min_rating
+        }
+        if city_lat is not None and city_lng is not None:
+            payload["locationBias"] = {
+                "circle": {
+                    "center": {"latitude": city_lat, "longitude": city_lng},
+                    "radius": api_radius_meters
+                }
+            }
+        if next_page_token:
+            payload["pageToken"] = next_page_token
+
+        res = requests.post(url, headers=headers, json=payload, timeout=15)
+        data = res.json()
+        pages_checked += 1
+
+        if res.status_code != 200:
+            err_msg = data.get("error", {}).get("message", res.text)
+            raise RuntimeError(f"Google Places API Error ({res.status_code}): {err_msg}")
+
+        places = data.get("places", [])
+        if not places:
+            break
+
+        for item in places:
+            rating = item.get("rating")
+            if rating is None or float(rating) < min_rating:
+                continue
+
+            # Calculate distance and enforce the chosen search radius
+            p_loc = item.get("location", {})
+            p_lat, p_lng = p_loc.get("latitude"), p_loc.get("longitude")
+            if city_lat is not None and p_lat is not None:
+                dist_miles = haversine_miles(city_lat, city_lng, p_lat, p_lng)
+                if dist_miles > radius_miles:
+                    continue
+            else:
+                dist_miles = None
+
+            name = item.get("displayName", {}).get("text", "N/A")
+            address = item.get("formattedAddress", "N/A")
+            phone = item.get("nationalPhoneNumber", "Not Found")
+            website = item.get("websiteUri", "")
+            reviews = item.get("userRatingCount", 0)
+            types = item.get("types", [])
+
+            results.append({
+                "Company Name": name,
+                "Category": categorize_company(name, types, address),
+                "Distance (mi)": dist_miles,
+                "Phone Number": phone,
+                "Email Address": "Scanning...",
+                "Website": website,
+                "Address": address,
+                "Google Rating": f"{rating} ★ ({reviews} reviews)",
+                "Raw Website": website
+            })
+
+            if len(results) >= max_results:
+                break
+
+        next_page_token = data.get("nextPageToken")
+        if not next_page_token:
+            break
+
+    return results[:max_results]
+
+def search_companies_free(query, max_results=20):
+    """Free web search fallback (no ratings or radius search)."""
+    if not DDGS_AVAILABLE:
+        raise RuntimeError("Missing 'ddgs' library. Add 'ddgs' to requirements.txt.")
+
+    bad_domains = [
+        'yelp.com', 'yellowpages.com', 'bbb.org', 'angi.com', 'homeadvisor.com',
+        'thumbtack.com', 'linkedin.com', 'facebook.com', 'instagram.com',
+        'wikipedia.org', 'mapquest.com', 'buildzoom.com', 'houzz.com',
+        'glassdoor.com', 'indeed.com', 'ziprecruiter.com', 'reddit.com',
+        'youtube.com', 'clutch.co', 'expertise.com', 'forbes.com', 'enr.com',
+        'homedepot.com', 'lowes.com', 'menards.com', 'acehardware.com',
+        'thespruce.com', 'familyhandyman.com', 'wikihow.com', 'bobvila.com',
+        'thisoldhouse.com', 'hgtv.com', 'merriam-webster.com', 'britannica.com'
+    ]
+
+    refined_query = f'{query} "contact" OR "services" -site:homedepot.com -site:lowes.com -site:yelp.com'
+    raw_hits = DDGS().text(refined_query, region="us-en", max_results=max_results * 3)
+    companies = []
+    seen_domains = set()
+
+    for hit in raw_hits:
+        link = hit.get("href", "")
+        title = hit.get("title", "")
+        snippet = hit.get("body", "")
+        if not link or not title:
+            continue
+
+        domain = urlparse(link).netloc.lower().replace("www.", "")
+        if not domain or domain in seen_domains or any(bad in domain for bad in bad_domains):
+            continue
+
+        seen_domains.add(domain)
+        company_name = title.split(" - ")[0].split(" | ")[0].split(" — ")[0].strip()
+
+        companies.append({
+            "Company Name": company_name,
+            "Category": categorize_company(company_name, [], snippet),
+            "Distance (mi)": None,
+            "Phone Number": "Scanning...",
+            "Email Address": "Scanning...",
+            "Website": f"https://{domain}",
+            "Address": "See Website",
+            "Google Rating": "N/A",
+            "Raw Website": link
+        })
+        if len(companies) >= max_results:
+            break
+
+    return companies
+
+# -----------------------------------------------------------------------------
+# MAIN APP INTERFACE
+# -----------------------------------------------------------------------------
+
+st.sidebar.markdown("### Search Settings")
+
+construction_type = st.sidebar.text_input(
+    "Type of Construction",
+    value="masonry",
+    placeholder="e.g., masonry, general contractor, roofing, electrical"
+)
+
+location = st.sidebar.text_input(
+    "Location",
+    value="Atlanta, GA",
+    placeholder="e.g., Atlanta, GA or Savannah, GA"
+)
+
+search_radius = st.sidebar.select_slider(
+    "Search Radius (miles)",
+    options=[5, 10, 15, 25, 50, 100],
+    value=25
+)
+
+max_leads = st.sidebar.slider("Maximum Results", min_value=5, max_value=50, value=20, step=5)
+st.sidebar.caption(f"⭐ Searches **4.0+ star** companies within **{search_radius} miles**.")
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("### Data Source")
+extract_contacts = st.sidebar.checkbox("Crawl Websites for Emails & Phones", value=True)
+api_choice = st.sidebar.radio("Search Engine", ["Google Places API (New)", "Free Web Search (No Ratings/Radius)"])
+
+google_api_key = ""
+if api_choice == "Google Places API (New)":
+    default_key = st.secrets.get("GOOGLE_API_KEY", "") if hasattr(st, "secrets") else ""
+    google_api_key = st.sidebar.text_input("Google Places API Key", value=default_key, type="password")
+
+run_search = st.sidebar.button("Run Search & Scraping 🚀")
+
+st.markdown('<div class="main-header">🏗️ Commercial Construction Lead Finder</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-header">Search 4.0★+ commercial construction companies by trade, city, and mile radius.</div>', unsafe_allow_html=True)
+
+if "scraped_data" not in st.session_state:
+    st.session_state.scraped_data = None
+if "last_label" not in st.session_state:
+    st.session_state.last_label = "leads"
+
+if run_search:
+    st.session_state.scraped_data = None
+
+    if not construction_type.strip() or not location.strip():
+        st.error("Please enter both a **Type of Construction** and a **Location**.")
+    else:
+        c_type = construction_type.strip()
+        loc = location.strip()
+        prefix = "" if "commercial" in c_type.lower() else "commercial "
+        combined_query = f"{prefix}{c_type} contractors near {loc}"
+        st.session_state.last_label = f"{c_type}_{loc}_{search_radius}mi".replace(" ", "_").replace(",", "")
+
+        with st.spinner(f"Searching for 4.0★+ {c_type} companies within {search_radius} miles of {loc}..."):
+            if api_choice == "Google Places API (New)" and not google_api_key:
+                st.error("Please enter your Google Places API Key.")
+            else:
+                try:
+                    if api_choice == "Google Places API (New)":
+                        raw_results = search_companies_via_places_new(
+                            combined_query, loc, google_api_key,
+                            radius_miles=search_radius, max_results=max_leads, min_rating=4.0
+                        )
+                    else:
+                        raw_results = search_companies_free(combined_query, max_leads)
+
+                    if not raw_results:
+                        st.warning(f"No 4.0★+ results found within {search_radius} miles of {loc}. Try increasing the search radius.")
+                    else:
+                        if extract_contacts:
+                            progress_bar = st.progress(0)
+                            status_text = st.empty()
+                            total = len(raw_results)
+
+                            def enrich_task(item):
+                                site = item["Raw Website"]
+                                need_phone = item["Phone Number"] in ("Scanning...", "Not Found", "N/A")
+                                email, phone = scrape_website_for_contacts(site, need_phone=need_phone)
+                                item["Email Address"] = email
+                                if need_phone:
+                                    item["Phone Number"] = phone
+                                return item
+
+                            status_text.text(f"Crawling {total} company websites for emails & phone numbers...")
+                            enriched_results = []
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                                futures = [executor.submit(enrich_task, item) for item in raw_results]
+                                for idx, future in enumerate(concurrent.futures.as_completed(futures)):
+                                    enriched_results.append(future.result())
+                                    progress_bar.progress((idx + 1) / total)
+                                    status_text.text(f"Scraped {idx + 1}/{total} websites...")
+
+                            progress_bar.empty()
+                            status_text.empty()
+                            raw_results = enriched_results
+                        else:
+                            for r in raw_results:
+                                r["Email Address"] = "Skipped"
+                                if r["Phone Number"] == "Scanning...":
+                                    r["Phone Number"] = "Skipped"
+
+                        df = pd.DataFrame(raw_results).drop(columns=["Raw Website"], errors="ignore")
+                        st.session_state.scraped_data = df
+                        st.success(f"Found {len(df)} companies (4.0★+) within {search_radius} miles of {loc}!")
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+# Display Results
+if st.session_state.scraped_data is not None and not st.session_state.scraped_data.empty:
+    df = st.session_state.scraped_data.copy()
+
+    total_leads = len(df)
+    emails_found = df["Email Address"].astype(str).str.contains("@", na=False).sum()
+    phones_found = df["Phone Number"].astype(str).str.contains(r'\d{3}', na=False).sum()
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.markdown(f'<div class="card"><strong>Total Leads (4.0★+)</strong><br><span style="font-size:1.8rem; font-weight:bold; color:#1E3A8A;">{total_leads}</span></div>', unsafe_allow_html=True)
+    with col2:
+        st.markdown(f'<div class="card"><strong>Emails Extracted</strong><br><span style="font-size:1.8rem; font-weight:bold; color:#10B981;">{emails_found} ({int(emails_found/total_leads*100)}%)</span></div>', unsafe_allow_html=True)
+    with col3:
+        st.markdown(f'<div class="card"><strong>Phone Numbers</strong><br><span style="font-size:1.8rem; font-weight:bold; color:#3B82F6;">{phones_found} ({int(phones_found/total_leads*100)}%)</span></div>', unsafe_allow_html=True)
+
+    st.markdown("---")
+
+    col_cat, col_sort = st.columns([2, 1])
+    with col_cat:
+        selected_category = st.selectbox("Filter by Category:", ["All"] + sorted(df["Category"].unique().tolist()))
+    with col_sort:
+        sort_by = st.selectbox(
+            "Sort Table By:",
+            ["Google Rating", "Company Name", "Category", "Email Address", "Phone Number"]
+        )
+
+    df_filtered = df if selected_category ==
