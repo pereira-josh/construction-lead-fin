@@ -129,5 +129,9 @@ def scrape_website_for_contacts(website_url, need_phone=True):
         if not emails or (need_phone and not phones):
             parsed = urlparse(res.url if res.status_code == 200 else url)
             base_domain = f"{parsed.scheme}://{parsed.netloc}"
-            for path in ['/contact', '/contact-us', '/about', '/about-us', '/bids', '/estimating']:
+                        for path in ['/contact', '/contact-us', '/about', '/about-us', '/bids', '/estimating']:
+                try:
+                    c_res = requests.get(f"{base_domain}{path}", headers=headers, timeout=5)
+                    if c_res.status_code == 200:
+                        
                 
